@@ -95,12 +95,35 @@ app.use('/assistente-ajuda', limitarAssistente);
 // inicial e o login não chegam a aparecer por um instante antes do redirecionamento.
 // Visitantes sem cookie (inclusive robôs do Google) não consultam a sessão.
 const PAGINAS_DESTINO_APOS_LOGIN = new Set([...PAGINAS_PRIVADAS_OU_DE_ACAO].filter((pagina) => pagina !== 'login.html'));
-app.get(['/', '/index.html', '/login.html'], middlewareSessao, async (req, res, next) => {
-    if (!req.session?.userId) return next();
+// O início e o login nunca dependem do banco: se a sessão ou a consulta falharem
+// ou demorarem, a página abre normalmente (o navegador redireciona depois).
+const ESPERA_MAXIMA_SESSAO_MS = 1500;
+function sessaoOpcional(req, res, next) {
+    let concluido = false;
+    const seguir = (indisponivel = false) => {
+        if (concluido) return;
+        concluido = true;
+        clearTimeout(limite);
+        if (indisponivel) req.sessaoIndisponivel = true;
+        next();
+    };
+    const limite = setTimeout(() => seguir(true), ESPERA_MAXIMA_SESSAO_MS);
+    middlewareSessao(req, res, (erro) => seguir(Boolean(erro)));
+}
+function comLimite(promessa) {
+    return Promise.race([
+        promessa,
+        new Promise((resolver, rejeitar) => setTimeout(() => rejeitar(new Error('tempo esgotado')), ESPERA_MAXIMA_SESSAO_MS))
+    ]);
+}
+app.get(['/', '/index.html', '/login.html'], sessaoOpcional, async (req, res, next) => {
+    if (req.sessaoIndisponivel || !req.session?.userId) return next();
     const ehLogin = req.path === '/login.html';
     if (!ehLogin && Object.prototype.hasOwnProperty.call(req.query, 'inicio')) return next();
     try {
-        const [[usuario]] = await db.promise().query('SELECT verificado FROM usuarios WHERE id = ? LIMIT 1', [req.session.userId]);
+        const [[usuario]] = await comLimite(
+            db.promise().query('SELECT verificado FROM usuarios WHERE id = ? LIMIT 1', [req.session.userId])
+        );
         if (!usuario || !(usuario.verificado == 1 || usuario.verificado === true)) return next();
     } catch (erro) {
         return next();
