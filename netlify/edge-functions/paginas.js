@@ -38,11 +38,18 @@ export function destinoAposLogin(url) {
     return pagina && PAGINAS_DO_PAINEL.has(pagina) ? proxima : '/dashboard.html';
 }
 
+// A página inicial nunca espera a API: se a sessão não for confirmada nesse
+// tempo (função fria, banco lento), a página abre e gbm-session.js redireciona depois.
+const ESPERA_MAXIMA_SESSAO_MS = 1500;
+
 async function estaLogado(request, url) {
     const cookie = request.headers.get('cookie') || '';
     if (!/(?:^|;\s*)gbm_sid=/.test(cookie)) return false;
     try {
-        const resposta = await fetch(new URL('/sessao-publica', url), { headers: { cookie } });
+        const resposta = await fetch(new URL('/sessao-publica', url), {
+            headers: { cookie },
+            signal: AbortSignal.timeout(ESPERA_MAXIMA_SESSAO_MS)
+        });
         if (!resposta.ok) return false;
         const dados = await resposta.json();
         return dados?.logado === true;
@@ -54,29 +61,42 @@ async function estaLogado(request, url) {
 export default async function paginas(request, context) {
     const url = new URL(request.url);
 
-    if (INICIO_OU_LOGIN.test(url.pathname)
-        && (url.pathname === '/login.html' || !url.searchParams.has('inicio'))
-        && await estaLogado(request, url)) {
-        return new Response(null, {
-            status: 302,
-            headers: { Location: destinoAposLogin(url), 'Cache-Control': 'private, no-store' }
-        });
+    // Qualquer falha aqui cai na página normal: o site nunca fica fora do ar
+    // por causa desta função.
+    try {
+        if (INICIO_OU_LOGIN.test(url.pathname)
+            && (url.pathname === '/login.html' || !url.searchParams.has('inicio'))
+            && await estaLogado(request, url)) {
+            return new Response(null, {
+                status: 302,
+                headers: { Location: destinoAposLogin(url), 'Cache-Control': 'private, no-store' }
+            });
+        }
+    } catch (erro) {
+        console.error('Verificação de sessão na página inicial:', erro?.message);
     }
 
     const resposta = await context.next();
     const tipo = resposta.headers.get('content-type') || '';
-    if (!EDITORIAIS.test(url.pathname) || !tipo.includes('text/html')) return resposta;
+    if (!EDITORIAIS.test(url.pathname) || !tipo.includes('text/html') || resposta.status !== 200) return resposta;
 
-    const nonce = gerarNonce();
-    const html = (await resposta.text()).replace(/<script(?=[\s>])/gi, `<script nonce="${nonce}"`);
-    const cabecalhos = new Headers(resposta.headers);
-    cabecalhos.set('Content-Security-Policy', cspPaginaEditorial(nonce));
-    // Cliques em anúncios abrem janelas de outros domínios a partir de iframes.
-    cabecalhos.set('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
-    cabecalhos.set('Cache-Control', 'no-cache');
-    cabecalhos.delete('content-length');
-    cabecalhos.delete('etag');
-    return new Response(html, { status: resposta.status, headers: cabecalhos });
+    const original = await resposta.text();
+    try {
+        const nonce = gerarNonce();
+        const html = original.replace(/<script(?=[\s>])/gi, `<script nonce="${nonce}"`);
+        const cabecalhos = new Headers(resposta.headers);
+        cabecalhos.set('Content-Security-Policy', cspPaginaEditorial(nonce));
+        // Cliques em anúncios abrem janelas de outros domínios a partir de iframes.
+        cabecalhos.set('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+        cabecalhos.set('Cache-Control', 'no-cache');
+        for (const nome of ['content-length', 'content-encoding', 'etag']) cabecalhos.delete(nome);
+        return new Response(html, { status: resposta.status, headers: cabecalhos });
+    } catch (erro) {
+        console.error('Nonce da página editorial:', erro?.message);
+        const cabecalhos = new Headers(resposta.headers);
+        for (const nome of ['content-length', 'content-encoding']) cabecalhos.delete(nome);
+        return new Response(original, { status: resposta.status, headers: cabecalhos });
+    }
 }
 
 export const config = {
