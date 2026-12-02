@@ -116,6 +116,26 @@ test('edge function: quem já está logado vai direto ao painel', async (t) => {
     resposta = await paginas(new Request('https://gbm-finance.com/login.html?next=%2F%2Fexemplo.invalid', { headers: cookie }), semUso);
     assert.equal(resposta.headers.get('location'), '/dashboard.html');
 
+    // API lenta ou fora do ar: a página inicial abre mesmo assim, sem esperar.
+    globalThis.fetch = (url, opcoes) => new Promise((_, rejeitar) => {
+        opcoes.signal.addEventListener('abort', () => rejeitar(opcoes.signal.reason));
+    });
+    const inicio = Date.now();
+    const lenta = await paginas(new Request('https://gbm-finance.com/', { headers: cookie }), {
+        next: async () => new Response('<script src="a.js"></script>', { headers: { 'content-type': 'text/html' } })
+    });
+    assert.equal(lenta.status, 200);
+    assert.ok(Date.now() - inicio < 4000, 'não pode prender a página inicial');
+    globalThis.fetch = async () => { throw new Error('rede indisponível'); };
+    const semRede = await paginas(new Request('https://gbm-finance.com/', { headers: cookie }), {
+        next: async () => new Response('<p>início</p>', { headers: { 'content-type': 'text/html' } })
+    });
+    assert.equal(semRede.status, 200);
+    globalThis.fetch = async (url, opcoes) => {
+        chamadas.push([String(url), opcoes?.headers?.cookie]);
+        return Response.json({ logado: true });
+    };
+
     // Sem cookie de sessão não há consulta: visitantes e robôs recebem a página.
     chamadas.length = 0;
     const pagina = await paginas(new Request('https://gbm-finance.com/'), {
